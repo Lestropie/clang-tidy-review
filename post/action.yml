@@ -27,6 +27,10 @@ inputs:
     description: "Set the exit code to be the amount of comments"
     required: false
     default: 'true'
+  hide_outdated_reviews:
+    description: "After posting the review, scan the PR for previous posts originating from this action and mark them as 'Outdated' so the conversation isn't bloated with stale review summaries."
+    required: false
+    default: false
   workflow_id:
     description: 'ID of the review workflow'
     default: ${{ github.event.workflow_run.id }}
@@ -44,3 +48,4 @@ runs:
     - --workflow_id=${{ inputs.workflow_id }}
     - --annotations=${{ inputs.annotations }}
     - --num-comments-as-exitcode=${{ inputs.num_comments_as_exitcode }}
+    - --hide-outdated-reviews=${{ inputs.hide_outdated_reviews }}

@@ -45,6 +45,10 @@ METADATA_FILE = Path("clang-tidy-review-metadata.json")
 REVIEW_FILE = Path("clang-tidy-review-output.json")
 PROFILE_DIR = Path("clang-tidy-review-profile")
 MAX_ANNOTATIONS = 10
+# Hidden marker appended to posts from this action so we can later find
+# our own prior posts and hide them as outdated. HTML comments are not
+# rendered in the GitHub UI.
+HIDE_COMMENT_MARKER = "<!-- clang-tidy-review-marker -->"
 
 
 class Metadata(TypedDict):
@@ -392,20 +396,26 @@ class PullRequest:
         """Download the PR review comments using the comfort-fade preview headers"""
         return self.pull_request.get_review_comments()
 
-    def post_lgtm_comment(self, body: str) -> None:
-        """Post a "LGTM" comment if everything's clean, making sure not to spam"""
+    def post_lgtm_comment(self, body: str, skip_dedup: bool = False) -> None:
+        """Post a "LGTM" comment if everything's clean, making sure not to spam.
+
+        When `skip_dedup` is True, the no-spam check is bypassed — used
+        when the caller plans to hide prior LGTM posts immediately
+        afterward, so a fresh visible comment is still needed.
+        """
 
         if not body:
             return
 
-        comments = self.get_pr_comments()
+        tagged_body = f"{body}\n\n{HIDE_COMMENT_MARKER}"
 
-        for comment in comments:
-            if comment.body == body:
-                print("Already posted, no need to update")
-                return
+        if not skip_dedup:
+            for comment in self.pull_request.get_issue_comments():
+                if comment.body == tagged_body:
+                    print("Already posted, no need to update")
+                    return
 
-        self.pull_request.create_issue_comment(body)
+        self.pull_request.create_issue_comment(tagged_body)
 
     def post_review(self, review: PRReview) -> None:
         """Submit a completed review"""
@@ -421,6 +431,55 @@ class PullRequest:
         self.repo._requester.requestJsonAndCheck(
             "POST", url, parameters=review, headers=headers
         )
+
+    def collect_outdatable_post_ids(self) -> list[str]:
+        """Return node IDs of issue comments and reviews on this PR that
+        contain the clang-tidy-review marker. Intended to be called
+        *before* posting a new review so the freshly-posted entry is
+        not included.
+        """
+        subject_ids: list[str] = []
+
+        for comment in self.pull_request.get_issue_comments():
+            if HIDE_COMMENT_MARKER in (comment.body or ""):
+                subject_ids.append(comment.node_id)
+
+        for review in self.pull_request.get_reviews():
+            if HIDE_COMMENT_MARKER in (review.body or ""):
+                subject_ids.append(review.node_id)
+
+        return subject_ids
+
+    def hide_posts_as_outdated(self, subject_ids: list[str]) -> None:
+        """Mark each subject ID as outdated via the GraphQL
+        minimizeComment mutation. Errors (e.g. for already-minimized
+        posts) are logged but not raised.
+        """
+        for subject_id in subject_ids:
+            self._minimize_as_outdated(subject_id)
+
+    def _minimize_as_outdated(self, subject_id: str) -> None:
+        """Call the GraphQL minimizeComment mutation for a single node."""
+        query = (
+            "mutation($id: ID!) {"
+            " minimizeComment(input: {subjectId: $id, classifier: OUTDATED})"
+            " { minimizedComment { isMinimized minimizedReason } }"
+            " }"
+        )
+        try:
+            self.repo._requester.requestJsonAndCheck(
+                "POST",
+                f"{self.api_url}/graphql",
+                input={"query": query, "variables": {"id": subject_id}},
+            )
+        except Exception as exc:
+            # Already-minimized comments and comments the token cannot
+            # minimize (e.g. posted by a different user) will raise; we
+            # don't want to fail the whole action over a stale post.
+            print(
+                f"Could not minimize prior post {subject_id}: {exc}",
+                flush=True,
+            )
 
 
 @contextlib.contextmanager
@@ -905,7 +964,7 @@ def create_review_file(
             )
 
     review: PRReview = {
-        "body": "clang-tidy made some suggestions",
+        "body": f"clang-tidy made some suggestions\n\n{HIDE_COMMENT_MARKER}",
         "event": "COMMENT",
         "comments": comments,
     }
@@ -1431,15 +1490,26 @@ def post_review(
     max_comments: int,
     lgtm_comment_body: str,
     dry_run: bool,
+    hide_outdated_reviews: bool = False,
 ) -> int:
     print(
         "Created the following review:\n", pprint.pformat(review, width=130), flush=True
     )
 
+    # Snapshot existing posts from this action before we post anything
+    # new, so we don't minimize the post we are about to make.
+    outdatable_ids: list[str] = []
+    if hide_outdated_reviews and not dry_run:
+        outdatable_ids = pull_request.collect_outdatable_post_ids()
+
     if not review or review["comments"] == []:
         print("No warnings to report, LGTM!")
         if not dry_run:
-            pull_request.post_lgtm_comment(lgtm_comment_body)
+            pull_request.post_lgtm_comment(
+                lgtm_comment_body, skip_dedup=hide_outdated_reviews
+            )
+            if hide_outdated_reviews:
+                pull_request.hide_posts_as_outdated(outdatable_ids)
         return 0
 
     total_comments = len(review["comments"])
@@ -1461,6 +1531,9 @@ def post_review(
 
     print("Posting the review:\n", pprint.pformat(trimmed_review), flush=True)
     pull_request.post_review(trimmed_review)
+
+    if hide_outdated_reviews:
+        pull_request.hide_posts_as_outdated(outdatable_ids)
 
     return total_comments
 

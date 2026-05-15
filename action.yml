@@ -81,6 +81,10 @@ inputs:
     description: "Action to take when encountering compile errors from Clang (clang-diagnostic-error). 'post' (default) will post the error as-is. 'skip' will ignore the error but post other errors. 'abort' will stop the action with an error if one is found."
     required: false
     default: post
+  hide_outdated_reviews:
+    description: "After posting the review, scan the PR for previous posts originating from this action and mark them as 'Outdated' so the conversation isn't bloated with stale review summaries."
+    required: false
+    default: false
   pr:
     default: ${{ github.event.pull_request.number }}
   repo:
@@ -113,3 +117,4 @@ runs:
     - --parallel=${{ inputs.parallel }}
     - --include-context-lines=${{ inputs.include_context_lines }}
     - --error-action=${{ inputs.error_action }}
+    - --hide-outdated-reviews=${{ inputs.hide_outdated_reviews }}
