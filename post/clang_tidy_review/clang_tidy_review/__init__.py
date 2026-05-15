@@ -656,59 +656,218 @@ def format_ordinary_line(source_line: str, line_offset: int) -> str:
     )
 
 
+def read_line_range(
+    filename: str,
+    start_line: int,
+    end_line: int,
+    offset_lookup: OffsetLookup,
+) -> str:
+    """Read lines [start_line, end_line] (0-indexed, inclusive) from filename.
+
+    Includes the trailing newline of the last line (if any) so byte
+    offsets line up with clang-tidy's reported offsets.
+    """
+    offsets = offset_lookup[filename]
+    start_offset = offsets[start_line]
+    with Path(filename).open() as f:
+        f.seek(start_offset)
+        if end_line + 1 < len(offsets):
+            return f.read(offsets[end_line + 1] - start_offset)
+        return f.read()
+
+
+def apply_replacements_to_text(
+    text: str, base_offset: int, replacements: list[ClangReplacement]
+) -> str:
+    """Apply non-overlapping clang-tidy replacements to ``text``.
+
+    ``base_offset`` is the byte offset in the underlying file at which
+    ``text`` begins. Replacements are applied in offset order; pure
+    insertions (Length == 0) at the same offset are applied in the order
+    they appear in ``replacements``.
+    """
+    indexed = sorted(
+        enumerate(replacements),
+        key=lambda pair: (pair[1]["Offset"], pair[1]["Length"], pair[0]),
+    )
+    parts: list[str] = []
+    cursor = 0
+    for _, rep in indexed:
+        start = rep["Offset"] - base_offset
+        end = start + rep["Length"]
+        if start < cursor or start < 0:
+            raise ValueError(
+                f"Overlapping or out-of-range replacement at file offset {rep['Offset']}"
+            )
+        parts.append(text[cursor:start])
+        parts.append(rep["ReplacementText"])
+        cursor = end
+    if cursor > len(text):
+        raise ValueError("Replacement extends past end of source range")
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
+def _format_diff_block(
+    filepath: str, line_idx: int, old_line: str, new_line: str
+) -> str:
+    """Render a clang-tidy replacement as an informational diff block.
+
+    Used as a fallback when a replacement can't be expressed as an
+    actionable Github suggestion (e.g. it lives in a different file from
+    the diagnostic).
+    """
+    rel_path = try_relative(filepath).as_posix()
+    old_block = "\n".join(f"- {line}" for line in old_line.splitlines())
+    new_block = "\n".join(f"+ {line}" for line in new_line.splitlines())
+    return f"\n{rel_path}:{line_idx}:\n```diff\n{old_block}\n{new_block}\n```\n"
+
+
+def _build_unified_suggestion(
+    replacements: list[ClangReplacement],
+    filename: str,
+    offset_lookup: OffsetLookup,
+    diagnostic_line: int,
+    commentable_lines: Optional[set[int]],
+) -> Optional[tuple[str, int, int]]:
+    """Try to fold every replacement into a single multi-line ``suggestion`` block.
+
+    Returns ``(suggestion_text, start_line, end_line)`` on success, or
+    ``None`` if it isn't safe to anchor the comment over the required
+    range (e.g. some intervening line isn't part of the PR diff, or
+    reading the source file failed).
+
+    The returned range is 0-indexed and always contains ``diagnostic_line``.
+    """
+    if not replacements or not filename:
+        return None
+
+    try:
+        start = min(diagnostic_line, min(r["LineNumber"] for r in replacements))
+        end = max(diagnostic_line, max(r["EndLineNumber"] for r in replacements))
+    except (KeyError, ValueError):
+        return None
+
+    if commentable_lines is not None and not all(
+        ln in commentable_lines for ln in range(start, end + 1)
+    ):
+        # Some line we'd have to anchor the comment to isn't part of the
+        # PR diff, so Github won't let us post a suggestion that covers
+        # it. Bail and let the caller fall back to per-set rendering.
+        return None
+
+    try:
+        offsets = offset_lookup[filename]
+        if start >= len(offsets):
+            return None
+        base_offset = offsets[start]
+        original_text = read_line_range(filename, start, end, offset_lookup)
+        new_text = apply_replacements_to_text(
+            original_text, base_offset, replacements
+        )
+    except (ValueError, OSError, KeyError, IndexError) as exc:
+        print(f"Note: could not build unified suggestion for {filename}: {exc}")
+        return None
+
+    new_text = new_text.rstrip("\r\n")
+    suggestion = f"\n```suggestion\n{new_text}\n```\n"
+    return suggestion, start, end
+
+
 def format_diff_line(
     diagnostic: ClangDiagnosticMessage,
     offset_lookup: OffsetLookup,
     line_num: int,
-) -> tuple[str, int]:
-    """Format a replacement as a Github suggestion or diff block"""
+    commentable_lines: Optional[set[int]] = None,
+) -> tuple[str, int, int]:
+    """Format a diagnostic's replacements as Github suggestion / diff blocks.
 
-    end_line = line_num
+    Where possible, all same-file replacements are folded into a single
+    multi-line ``suggestion`` block so the change can be applied directly
+    from the Github web interface. When that isn't safe (the implied
+    anchor range would span lines that aren't part of the PR diff, or
+    the source file can't be reread), each replacement set falls back to
+    the legacy behaviour: replacements on the diagnostic line become
+    their own suggestion, anything else becomes an informational diff
+    block. Cross-file replacements (e.g. an edit to a header) always
+    render as diff blocks since a Github review comment can only anchor
+    to a single location.
 
-    # We're going to be appending to this
-    code_blocks = ""
-
+    Returns ``(code_blocks, start_line, end_line)``. ``start_line`` and
+    ``end_line`` are 0-indexed and identify the source range the comment
+    must be anchored to for the suggestion(s) to apply.
+    """
     replacement_sets = collate_replacement_sets(diagnostic, offset_lookup)
 
-    for replacement_line_num, replacement_set in replacement_sets.items():
+    if not replacement_sets:
+        return "", line_num, line_num
+
+    diagnostic_filename = diagnostic.get("FilePath") or ""
+    if diagnostic_filename:
+        diagnostic_filename = Path(diagnostic_filename).resolve().as_posix()
+
+    # Partition replacements: those in the diagnostic's file are
+    # candidates for inclusion in the actionable suggestion; replacements
+    # in other files can only be rendered informationally.
+    same_file_reps: list[ClangReplacement] = []
+    cross_file_groups: list[list[ClangReplacement]] = []
+    for group in replacement_sets.values():
+        same = [r for r in group if r["FilePath"] == diagnostic_filename]
+        other = [r for r in group if r["FilePath"] != diagnostic_filename]
+        same_file_reps.extend(same)
+        if other:
+            cross_file_groups.append(other)
+
+    code_blocks = ""
+    start_line = line_num
+    end_line = line_num
+
+    unified = _build_unified_suggestion(
+        same_file_reps,
+        diagnostic_filename,
+        offset_lookup,
+        line_num,
+        commentable_lines,
+    )
+
+    if unified is not None:
+        suggestion_text, start_line, end_line = unified
+        code_blocks += suggestion_text
+    elif same_file_reps:
+        # Couldn't build one big suggestion safely; emit per-line:
+        # same-line replacements still become suggestions (Github will
+        # apply them at the diagnostic anchor) and anything off-line
+        # becomes a diff block so reviewers can at least see it.
+        for replacement_line_num, replacement_set in replacement_sets.items():
+            same_group = [
+                r for r in replacement_set if r["FilePath"] == diagnostic_filename
+            ]
+            if not same_group:
+                continue
+            old_line, new_line = replace_one_line(
+                same_group, replacement_line_num, offset_lookup
+            )
+            print(f"----------\n{old_line=}\n{new_line=}\n----------")
+            if replacement_line_num == line_num:
+                code_blocks += f"\n```suggestion\n{new_line}\n```\n"
+                end_line = same_group[-1]["EndLineNumber"]
+            else:
+                code_blocks += _format_diff_block(
+                    same_group[0]["FilePath"],
+                    replacement_line_num,
+                    old_line,
+                    new_line,
+                )
+
+    for group in cross_file_groups:
         old_line, new_line = replace_one_line(
-            replacement_set, replacement_line_num, offset_lookup
+            group, group[0]["LineNumber"], offset_lookup
+        )
+        code_blocks += _format_diff_block(
+            group[0]["FilePath"], group[0]["LineNumber"], old_line, new_line
         )
 
-        print(f"----------\n{old_line=}\n{new_line=}\n----------")
-
-        # If the replacement is for the same line as the
-        # diagnostic (which is where the comment will be), then
-        # format the replacement as a suggestion. Otherwise,
-        # format it as a diff
-        if replacement_line_num == line_num:
-            code_blocks += f"""
-```suggestion
-{new_line}
-```
-"""
-            end_line = replacement_set[-1]["EndLineNumber"]
-        else:
-            # Prepend each line in the replacement line with "+ "
-            # in order to make a nice diff block. The extra
-            # whitespace is so the multiline dedent-ed block below
-            # doesn't come out weird.
-            whitespace = "\n                "
-            new_line = whitespace.join([f"+ {line}" for line in new_line.splitlines()])
-            old_line = whitespace.join([f"- {line}" for line in old_line.splitlines()])
-
-            rel_path = try_relative(replacement_set[0]["FilePath"]).as_posix()
-            code_blocks += textwrap.dedent(
-                f"""\
-
-                {rel_path}:{replacement_line_num}:
-                ```diff
-                {old_line}
-                {new_line}
-                ```
-                """
-            )
-    return code_blocks, end_line
+    return code_blocks, start_line, end_line
 
 
 def try_relative(path: str) -> pathlib.Path:
@@ -787,13 +946,16 @@ def make_comment_from_diagnostic(
     filename: str,
     offset_lookup: OffsetLookup,
     notes: list[ClangDiagnosticMessage],
-) -> tuple[str, int]:
-    """Create a comment from a diagnostic
+    commentable_lines: Optional[set[int]] = None,
+) -> tuple[str, int, int]:
+    """Create a comment from a diagnostic.
 
     Comment contains the diagnostic message, plus its name, along with
     code block(s) containing either the exact location of the
     diagnostic, or suggested fix(es).
 
+    Returns ``(body, start_line, end_line)``. Line numbers are 1-indexed
+    and identify the range the review comment should be anchored to.
     """
 
     line_num = find_line_number_from_offset(
@@ -802,7 +964,7 @@ def make_comment_from_diagnostic(
     line_offset: int = diagnostic["FileOffset"] - offset_lookup[filename][line_num]
 
     source_line = read_one_line(filename, offset_lookup[filename][line_num])
-    end_line = line_num
+    start_line = end_line = line_num
 
     print(
         f"""{diagnostic}
@@ -811,7 +973,9 @@ def make_comment_from_diagnostic(
     )
 
     if diagnostic["Replacements"]:
-        code_blocks, end_line = format_diff_line(diagnostic, offset_lookup, line_num)
+        code_blocks, start_line, end_line = format_diff_line(
+            diagnostic, offset_lookup, line_num, commentable_lines
+        )
     else:
         # No fixit, so just point at the problem
         code_blocks = format_ordinary_line(source_line, line_offset)
@@ -822,7 +986,7 @@ def make_comment_from_diagnostic(
         f"warning: {diagnostic['Message']} [{diagnostic_name}]\n{code_blocks}"
     )
 
-    return comment_body, end_line + 1
+    return comment_body, start_line + 1, end_line + 1
 
 
 def create_review_file(
@@ -863,25 +1027,33 @@ def create_review_file(
             print(f"Skipping '{diagnostic_message}'")
             continue
 
-        comment_body, end_line = make_comment_from_diagnostic(
+        rel_path = try_relative(
+            get_diagnostic_file_path(diagnostic, build_dir)
+        ).as_posix()
+
+        # Tell the formatter which source lines the PR diff lets us
+        # anchor a comment to (0-indexed) so it can decide whether to
+        # extend a suggestion across multiple lines.
+        commentable_lines = (
+            {ln - 1 for ln in diff_lookup[rel_path]}
+            if rel_path in diff_lookup
+            else None
+        )
+
+        comment_body, start_line, end_line = make_comment_from_diagnostic(
             diagnostic["DiagnosticName"],
             diagnostic_message,
             get_diagnostic_file_path(diagnostic, build_dir),
             offset_lookup,
             notes=diagnostic.get("Notes", []),
+            commentable_lines=commentable_lines,
         )
 
-        rel_path = try_relative(
-            get_diagnostic_file_path(diagnostic, build_dir)
-        ).as_posix()
-        # diff lines are 1-indexed
-        source_line = 1 + find_line_number_from_offset(
-            offset_lookup,
-            get_diagnostic_file_path(diagnostic, build_dir),
-            diagnostic_message["FileOffset"],
-        )
-
-        if rel_path not in diff_lookup or end_line not in diff_lookup[rel_path]:
+        if (
+            rel_path not in diff_lookup
+            or end_line not in diff_lookup[rel_path]
+            or start_line not in diff_lookup[rel_path]
+        ):
             print(
                 f"WARNING: Skipping comment for file '{rel_path}' not in PR changeset. Comment body is:\n{comment_body}"
             )
@@ -896,11 +1068,11 @@ def create_review_file(
             }
         )
         # If this is a multiline comment, we need a couple more bits:
-        if end_line != source_line:
+        if end_line != start_line:
             comments[-1].update(
                 {
                     "start_side": "RIGHT",
-                    "start_line": source_line,
+                    "start_line": start_line,
                 }
             )
 
