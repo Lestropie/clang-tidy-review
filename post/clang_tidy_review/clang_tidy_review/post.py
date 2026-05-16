@@ -63,6 +63,15 @@ def main() -> int:
         type=bool_argument,
         default=True,
     )
+    parser.add_argument(
+        "--hide-outdated-reviews",
+        help=(
+            "After posting the review, hide previous posts originating "
+            "from this action by flagging them as Outdated."
+        ),
+        type=bool_argument,
+        default=False,
+    )
     add_auth_arguments(parser)
     parser.add_argument(
         "reviews",
@@ -102,7 +111,12 @@ def main() -> int:
     else:
         lgtm_comment_body = strip_enclosing_quotes(args.lgtm_comment_body)
         exit_code = post_review(
-            pull_request, review, args.max_comments, lgtm_comment_body, args.dry_run
+            pull_request,
+            review,
+            args.max_comments,
+            lgtm_comment_body,
+            args.dry_run,
+            args.hide_outdated_reviews,
         )
 
     return (exit_code or 0) if args.num_comments_as_exitcode else 0

@@ -142,6 +142,15 @@ def main():
         choices=("post", "skip", "abort"),
     )
     parser.add_argument(
+        "--hide-outdated-reviews",
+        help=(
+            "After posting the review, hide previous posts originating "
+            "from this action by flagging them as Outdated."
+        ),
+        type=bool_argument,
+        default=False,
+    )
+    parser.add_argument(
         "--dry-run", help="Run and generate review, but don't post", action="store_true"
     )
     add_auth_arguments(parser)
@@ -214,7 +223,12 @@ def main():
     else:
         lgtm_comment_body = strip_enclosing_quotes(args.lgtm_comment_body)
         post_review(
-            pull_request, review, args.max_comments, lgtm_comment_body, args.dry_run
+            pull_request,
+            review,
+            args.max_comments,
+            lgtm_comment_body,
+            args.dry_run,
+            args.hide_outdated_reviews,
         )
 
 
