@@ -1342,6 +1342,15 @@ def cull_comments(
     """
 
     unposted_comments = {HashableComment(**c) for c in review["comments"]}
+
+    full_dedup_comments = [c.__dict__ for c in sorted(unposted_comments)]
+    print(
+        f"===== BEGIN FULL DEDUPLICATED WARNINGS ({len(full_dedup_comments)}) =====\n"
+        + pprint.pformat(full_dedup_comments, width=130)
+        + "\n===== END FULL DEDUPLICATED WARNINGS =====",
+        flush=True,
+    )
+
     posted_comments = {
         HashableComment(c.body, c.line or c.original_line, c.path, c.side)
         for c in pull_request.get_pr_comments()
