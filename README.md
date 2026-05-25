@@ -126,6 +126,11 @@ at once, so `clang-tidy-review` will only attempt to post the first
 - `error_action`: Action to take when encountering compile errors from Clang (clang-diagnostic-error).
   'post' (default) will post the error as-is. 'skip' will ignore the error but post other errors.
   'abort' will stop the action with an error if one is found.
+- `hide_outdated_reviews`: After posting the review, scan the PR for previous posts
+  originating from this action (identified by a hidden marker the action injects into
+  every post) and mark them as 'Outdated' so the conversation isn't bloated with stale
+  review summaries.
+  - default: false
 
 ## Outputs
 

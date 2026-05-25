@@ -391,7 +391,9 @@ def test_read_one_line():
 
 
 def test_format_diff_line():
-    code_blocks, end_line = ctr.format_diff_line(TEST_DIAGNOSTIC, TEST_OFFSET_LOOKUP, 4)
+    code_blocks, start_line, end_line = ctr.format_diff_line(
+        TEST_DIAGNOSTIC, TEST_OFFSET_LOOKUP, 4
+    )
 
     expected_replacement = textwrap.dedent(
         """
@@ -401,11 +403,128 @@ def test_format_diff_line():
         """
     )
     assert code_blocks == expected_replacement
+    assert start_line == 4
     assert end_line == 4
 
 
+def test_format_diff_line_off_line_replacement_becomes_suggestion():
+    """A replacement that doesn't land on the diagnostic line should still
+    be converted into an actionable suggestion when the anchor range is
+    commentable.
+    """
+    # The diagnostic itself is reported at line 4 (offset 41) but the
+    # replacement is on line 5 (offset 95: the '  if (name.compare...' line,
+    # 30 chars long excluding its trailing newline).
+    diagnostic = {
+        "Message": "synthetic test diagnostic",
+        "FilePath": str(TEST_FILE),
+        "FileOffset": 41,
+        "Replacements": [
+            {
+                "FilePath": str(TEST_FILE),
+                "Offset": 95,
+                "Length": 30,
+                "ReplacementText": '  if (name == "Peter") {',
+            }
+        ],
+    }
+
+    commentable = {4, 5}
+    code_blocks, start_line, end_line = ctr.format_diff_line(
+        diagnostic, TEST_OFFSET_LOOKUP, 4, commentable
+    )
+
+    assert start_line == 4
+    assert end_line == 5
+    assert code_blocks == (
+        "\n```suggestion\n"
+        "const std::string selective_hello(std::string name) {\n"
+        '  if (name == "Peter") {\n'
+        "```\n"
+    )
+
+
+def test_format_diff_line_falls_back_when_anchor_not_commentable():
+    """If lines that would need to be anchored aren't part of the PR
+    diff, we keep the legacy formatting (suggestion at the diagnostic
+    line + diff block for the off-line replacement).
+    """
+    diagnostic = {
+        "Message": "synthetic test diagnostic",
+        "FilePath": str(TEST_FILE),
+        "FileOffset": 41,
+        "Replacements": [
+            {
+                "FilePath": str(TEST_FILE),
+                "Offset": 95,
+                "Length": 30,
+                "ReplacementText": '  if (name == "Peter") {',
+            }
+        ],
+    }
+
+    # Line 4 is in the diff but line 5 is not, so we can't extend the
+    # anchor over it.
+    commentable = {4}
+    code_blocks, start_line, end_line = ctr.format_diff_line(
+        diagnostic, TEST_OFFSET_LOOKUP, 4, commentable
+    )
+
+    assert start_line == 4
+    assert end_line == 4
+    assert "```diff" in code_blocks
+    assert "```suggestion" not in code_blocks
+
+
+def test_apply_replacements_to_text():
+    text = "const std::string selective_hello(std::string name) {\n"
+    replacements = [
+        {
+            "FilePath": "ignored",
+            "Offset": 100,
+            "Length": 6,
+            "ReplacementText": "",
+        }
+    ]
+    result = ctr.apply_replacements_to_text(text, 100, replacements)
+    assert result == "std::string selective_hello(std::string name) {\n"
+
+
+def test_apply_replacements_to_text_multiple():
+    """Two insertions on the same line, applied in offset order."""
+    text = "std::string hello(std::string name) {\n"
+    # base_offset 200 places "std::string hello(std::string name) {\n"
+    # such that file Offset 200 = position 0 (before 'std::string') and
+    # file Offset 230 = position 30 (right before 'name').
+    replacements = [
+        {
+            "FilePath": "ignored",
+            "Offset": 200,
+            "Length": 0,
+            "ReplacementText": "const ",
+        },
+        {
+            "FilePath": "ignored",
+            "Offset": 230,
+            "Length": 0,
+            "ReplacementText": "&",
+        },
+    ]
+    result = ctr.apply_replacements_to_text(text, 200, replacements)
+    assert result == "const std::string hello(std::string &name) {\n"
+
+
+def test_apply_replacements_to_text_rejects_overlap():
+    replacements = [
+        {"FilePath": "x", "Offset": 0, "Length": 5, "ReplacementText": "a"},
+        {"FilePath": "x", "Offset": 3, "Length": 2, "ReplacementText": "b"},
+    ]
+    with pytest.raises(ValueError):
+        ctr.apply_replacements_to_text("hello world", 0, replacements)
+
+
 def test_make_comment():
-    comment, end_line = ctr.make_comment_from_diagnostic(
+    comment, start_line, end_line = ctr.make_comment_from_diagnostic(
         "readability-const-return-type",
         TEST_DIAGNOSTIC,
         str(TEST_FILE),
@@ -423,6 +542,7 @@ def test_make_comment():
         """  # noqa: E501
     )
     assert comment == expected_comment
+    assert start_line == 5
     assert end_line == 5
 
 
@@ -461,7 +581,7 @@ def test_format_notes():
 
 
 def test_make_comment_with_notes():
-    comment, end_line = ctr.make_comment_from_diagnostic(
+    comment, start_line, end_line = ctr.make_comment_from_diagnostic(
         "readability-const-return-type",
         TEST_DIAGNOSTIC,
         str(TEST_FILE),
@@ -497,6 +617,7 @@ def test_make_comment_with_notes():
         """  # noqa: E501
     )
     assert comment == expected_comment
+    assert start_line == 5
     assert end_line == 5
 
 
