@@ -1393,18 +1393,30 @@ def get_line_ranges(
 
 
 def cull_comments(
-    pull_request: PullRequest, review: PRReview, max_comments: int
+    pull_request: PullRequest,
+    review: PRReview,
+    max_comments: int,
+    skip_dedup: bool = False,
 ) -> PRReview:
     """Remove comments from review that have already been posted, and keep
     only the first max_comments
 
+    When `skip_dedup` is True, the scan of prior posts is bypassed and no
+    comments are excluded for matching an already-posted comment. This is
+    used in hide-outdated mode, where prior posts are minimized as Outdated,
+    so deduplicating against them would leave gaps in the fresh review.
+
     """
 
     unposted_comments = {HashableComment(**c) for c in review["comments"]}
-    posted_comments = {
-        HashableComment(c.body, c.line or c.original_line, c.path, c.side)
-        for c in pull_request.get_pr_comments()
-    }
+    posted_comments = (
+        set()
+        if skip_dedup
+        else {
+            HashableComment(c.body, c.line or c.original_line, c.path, c.side)
+            for c in pull_request.get_pr_comments()
+        }
+    )
 
     review["comments"] = [
         c.__dict__ for c in sorted(unposted_comments - posted_comments)
@@ -1519,7 +1531,9 @@ def post_review(
     decorated_review = decorate_comments(review)
 
     print("Removing already posted or extra comments", flush=True)
-    trimmed_review = cull_comments(pull_request, decorated_review, max_comments)
+    trimmed_review = cull_comments(
+        pull_request, decorated_review, max_comments, skip_dedup=hide_outdated_reviews
+    )
 
     if not trimmed_review["comments"]:
         print("Everything already posted!")
